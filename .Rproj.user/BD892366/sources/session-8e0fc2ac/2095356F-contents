@@ -1,0 +1,269 @@
+############################################################
+# FluSight Multi‑Model Epimodulation Evaluation
+# Exact COVID logic, adapted for FluSight data
+############################################################
+
+library(covidHubUtils)
+library(tidyverse)
+library(forecast)
+library(mgcv)
+library(lightgbm)
+library(prophet)
+
+############################################################
+# Load FluSight hospitalization data
+############################################################
+hosps <- load_truth(hub = "FluSight") 
+unique_states <- unique(hosps$location_name)
+
+# Forecast horizon (4 weeks ahead)
+forecast_len <- 28
+
+# Training start/end
+start_date <- min(hosps$target_end_date)
+end_date <- max(hosps$target_end_date) - forecast_len
+
+# Dates for evaluation
+date_seq <- unique(hosps$target_end_date)
+
+# Remove unwanted regions
+unique_states <- setdiff(unique_states, c("American Samoa", "United States"))
+
+############################################################
+# Model fit/predict wrappers (same as COVID)
+############################################################
+fit_spline <- function(y) {
+  n <- length(y)
+  k_use <- min(20, n - 1)
+  mgcv::gam(y ~ s(t, k = k_use), data = data.frame(y = y + 1, t = 1:n))
+}
+predict_spline <- function(model, h, len_train) {
+  as.numeric(pmax(0, predict(model, newdata = data.frame(t = (len_train+1):(len_train+h)))))
+}
+
+fit_ets <- function(y) forecast::ets(y)
+predict_ets <- function(model, h, len_train) {
+  as.numeric(pmax(0, forecast::forecast(model, h = h)$mean))
+}
+
+fit_arima <- function(y) forecast::auto.arima(y)
+predict_arima <- function(model, h, len_train) {
+  as.numeric(pmax(0, forecast::forecast(model, h = h)$mean))
+}
+
+fit_hw <- function(y) forecast::holt(y, h = forecast_len)
+predict_hw <- function(model, h, len_train) {
+  as.numeric(pmax(0, model$mean))
+}
+
+fit_prophet <- function(y) {
+  ds <- seq.Date(Sys.Date() - length(y) + 1, Sys.Date(), by = "day")
+  df <- data.frame(ds = ds, y = y)
+  prophet::prophet(
+    df,
+    yearly.seasonality = FALSE,
+    weekly.seasonality = FALSE,
+    daily.seasonality = FALSE,
+    verbose = FALSE
+  )
+}
+predict_prophet <- function(model, h, len_train) {
+  last_ds <- as.Date(as.character(tail(model$history$ds, 1)))
+  future <- data.frame(ds = seq.Date(last_ds + 1, by = "day", length.out = h))
+  fc <- predict(model, future)
+  as.numeric(pmax(0, fc$yhat))
+}
+
+fit_lgb <- function(y) {
+  lightgbm::lightgbm(
+    params = list(objective = "regression", verbose = -1),
+    data = lightgbm::lgb.Dataset(data = matrix(seq_along(y)), label = y),
+    nrounds = 100,
+    verbose = -1
+  )
+}
+predict_lgb <- function(model, h, len_train) {
+  pred_idx <- (len_train + 1):(len_train + h)
+  as.numeric(pmax(0, predict(model, matrix(pred_idx))))
+}
+
+############################################################
+# Helper: reshape array to df
+############################################################
+cast_to_df <- function(array_3d) {
+  d <- dim(array_3d)
+  n <- prod(d)
+  idx1 <- integer(n)
+  idx2 <- integer(n)
+  idx3 <- integer(n)
+  values <- numeric(n)
+  
+  count <- 1
+  for (i in 1:d[1]) {
+    for (j in 1:d[2]) {
+      for (k in 1:d[3]) {
+        idx1[count] <- i
+        idx2[count] <- j
+        idx3[count] <- k
+        values[count] <- array_3d[i, j, k]
+        count <- count + 1
+      }
+    }
+  }
+  
+  data.frame(
+    state = idx1,
+    date  = idx2,
+    h     = idx3,
+    mse   = values
+  )
+}
+
+############################################################
+# Core evaluation function (same as COVID + minimal padding)
+############################################################
+run_eval <- function(fit_fn, pred_fn, window_lag = 10000, include_hist = FALSE) {
+  mse_df_ar <- array(NA, dim = c(length(unique_states), length(date_seq), forecast_len))
+  mse_df_sm <- array(NA, dim = c(length(unique_states), length(date_seq), forecast_len))
+  forecasts <- array(NA, dim = c(length(unique_states), length(date_seq), forecast_len))
+  truth_ <- array(NA, dim = c(length(unique_states), length(date_seq), forecast_len))
+  
+  min_date_idx <- 10
+  
+  for (state_idx in seq_along(unique_states)) {
+    state <- unique_states[state_idx]
+    hosps_state <- hosps[hosps$location_name == state,]
+    
+    for (date_idx in min_date_idx:length(date_seq)) {
+      predict_to_date <- date_seq[date_idx]
+      
+      hosps_local <- hosps_state %>%
+        arrange(target_end_date) %>%
+        filter(target_end_date <= predict_to_date) %>%
+        filter(target_end_date > start_date)
+      
+      train_hosps <- hosps_local %>% filter(target_end_date <= end_date)
+      
+      hosps_truth <- hosps_state %>%
+        arrange(target_end_date) %>%
+        filter(target_end_date <= predict_to_date + forecast_len) %>%
+        filter(target_end_date > start_date)
+      
+      data_to_train <- tail(train_hosps$value, 200)
+      if (length(data_to_train) < 5) next
+      
+      model_fit <- fit_fn(data_to_train)
+      arrrr_preds <- pred_fn(model_fit, forecast_len, length(data_to_train))
+      
+      if (date_idx > min_date_idx) {
+        prev_indices <- max((date_idx - window_lag), 1):(date_idx - 1)
+        n_prev <- length(prev_indices)
+        
+        forecasts_modified <- matrix(forecasts[state_idx, prev_indices, ], nrow = n_prev, ncol = forecast_len)
+        truths_modified <- matrix(truth_[state_idx, prev_indices, ], nrow = n_prev, ncol = forecast_len)
+        
+        if (include_hist) {
+          cumsum_mat <- matrix(NA, nrow = n_prev, ncol = forecast_len)
+          for (k in seq_len(n_prev)) {
+            hist_val <- truths_modified[k, 1]
+            fc_vals  <- forecasts_modified[k, ]
+            vals     <- c(hist_val, fc_vals[-1])
+            cumsum_mat[k, ] <- cumsum(ifelse(is.na(vals), 0, vals))
+          }
+        } else {
+          cumsum_mat <- matrix(NA, nrow = n_prev, ncol = forecast_len)
+          for (k in seq_len(n_prev)) {
+            fc_vals   <- forecasts_modified[k, ]
+            cumsum_mat[k, ] <- cumsum(ifelse(is.na(fc_vals), 0, fc_vals))
+          }
+        }
+        
+        mask <- (!is.na(forecasts_modified)) & (!is.na(cumsum_mat)) & (!is.na(truths_modified))
+        
+        loss_f <- function(theta) {
+          f_theta <- forecasts_modified * exp(-theta * cumsum_mat)
+          if (sum(mask, na.rm = TRUE) == 0) return(1e10)
+          mean(abs(f_theta[mask] - truths_modified[mask]), na.rm = TRUE)
+        }
+        
+        optim_call <- optim(1e-5, f = loss_f, lower = 0, upper = 1, method = 'L-BFGS-B')
+        temp_proj <- arrrr_preds * exp(-optim_call$par * cumsum(arrrr_preds))
+      } else {
+        temp_proj <- arrrr_preds
+      }
+      
+      # Minimal fix: pad to exactly forecast_len
+      pad_to_len <- function(x) {
+        out <- rep(NA, forecast_len)
+        out[seq_len(min(length(x), forecast_len))] <- x[seq_len(min(length(x), forecast_len))]
+        out
+      }
+      
+      mse_df_ar[state_idx, date_idx, ] <- abs(pad_to_len(arrrr_preds) - pad_to_len(hosps_truth$value))
+      mse_df_sm[state_idx, date_idx, ] <- abs(pad_to_len(temp_proj) - pad_to_len(hosps_truth$value))
+      forecasts[state_idx, date_idx, ] <- pad_to_len(arrrr_preds)
+      truth_[state_idx, date_idx, ] <- pad_to_len(hosps_truth$value)
+    }
+  }
+  
+  mse_df_orig <- cast_to_df(mse_df_ar)
+  mse_df_epi <- cast_to_df(mse_df_sm)
+  mse_df_orig$model <- "original"
+  mse_df_epi$model <- "epimodulated"
+  
+  rbind(mse_df_orig, mse_df_epi)
+}
+
+############################################################
+# Model list
+############################################################
+model_list <- list(
+  spline  = list(fit_fn = fit_spline,  pred_fn = predict_spline),
+  hw      = list(fit_fn = fit_hw,      pred_fn = predict_hw),
+  ets     = list(fit_fn = fit_ets,     pred_fn = predict_ets),
+  arima   = list(fit_fn = fit_arima,   pred_fn = predict_arima),
+  lgb     = list(fit_fn = fit_lgb,     pred_fn = predict_lgb),
+  prophet = list(fit_fn = fit_prophet, pred_fn = predict_prophet)
+)
+
+############################################################
+# Run all models with and without history
+############################################################
+results_flu <- list()
+
+for (model_name in names(model_list)) {
+  for (hist_setting in c(FALSE, TRUE)) {
+    cat("Running FluSight:", model_name, "- include_hist =", hist_setting, "\n")
+    res <- run_eval(
+      fit_fn = model_list[[model_name]]$fit_fn,
+      pred_fn = model_list[[model_name]]$pred_fn,
+      window_lag = 4,
+      include_hist = hist_setting
+    )
+    res$forecaster <- model_name
+    res$include_hist <- hist_setting
+    results_flu[[paste0(model_name, "_", hist_setting)]] <- res
+  }
+}
+
+# Combine results
+all_results_flu <- do.call(rbind, results_flu)
+all_results_flu %>% group_by(model) %>% summarize(mse=mean(mse,na.rm=T))
+
+
+mean(!is.nan(all_results_flu[all_results_flu$model == "original",]$mse),na.rm=T)
+############################################################
+# Summarize improvement
+############################################################
+diff_summary_flu <- all_results_flu %>%
+  group_by(forecaster, include_hist, date) %>%
+  summarize(mean_mse = mean(mse, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = include_hist, values_from = mean_mse, names_prefix = "hist_") %>%
+  mutate(improvement = hist_FALSE - hist_TRUE)
+
+# Plot
+ggplot(diff_summary_flu, aes(x = date, y = improvement, color = forecaster)) +
+  geom_line() +
+  theme_minimal() +
+  labs(y = "Improvement from Including History",
+       title = "FluSight Forecast MSE Gain with Epimodulation History")
